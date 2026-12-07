@@ -110,6 +110,26 @@ type Client struct {
 
 	once sync.Once
 
+	// closed is set by Close. A request counts itself before it checks
+	// closed - DoDeadline in pendingRequestsCount, SendNowait in
+	// nowaitEnqueuing - and Close waits for both counts after setting it, so
+	// either the request sees closed or Close sees the request. No lock is
+	// taken on the request path. A request also checks closed before it
+	// counts itself: once closed is set, refused requests leave the counts
+	// alone, so a stream of them cannot keep Close waiting.
+	closed          atomic.Bool
+	nowaitEnqueuing atomic.Int32
+
+	// started is set once init has made the queue and started the goroutines.
+	started atomic.Bool
+
+	closeOnce sync.Once
+
+	// the sweeper is stopped before the worker: it takes requests out of the
+	// queue and puts them back, and the writer must find every one of them
+	sweeperStop, sweeperDone chan struct{}
+	stopCh, workerDone       chan struct{}
+
 	lastErrLock sync.Mutex
 	lastErr     error
 
@@ -129,7 +149,14 @@ var (
 	// more requests to the server due to Client.MaxPendingRequests limit.
 	ErrPendingRequestsOverflow = errors.New("Pending requests overflow. Increase Client.MaxPendingRequests, " +
 		"reduce requests rate or speed up the server")
+
+	// ErrClientClosed is returned for requests made after Client.Close.
+	ErrClientClosed = errors.New("fastrpc: client is closed")
 )
+
+// closeWriteTimeout bounds the final write on Close when WriteTimeout is
+// not set, so a server that stopped reading cannot hold Close forever.
+var closeWriteTimeout = 10 * time.Second
 
 // SendNowait schedules the given request for sending to the server
 // set in Client.Addr.
@@ -143,9 +170,9 @@ var (
 // otherwise returns false.
 //
 // Response for the given request is ignored.
+//
+// Returns false after Close.
 func (c *Client) SendNowait(req RequestWriter, releaseReq func(req RequestWriter)) bool {
-	c.once.Do(c.init)
-
 	// Do not track 'nowait' request as a pending request, since it
 	// has no response.
 
@@ -153,7 +180,12 @@ func (c *Client) SendNowait(req RequestWriter, releaseReq func(req RequestWriter
 	wi.req = req
 	wi.releaseReq = releaseReq
 	wi.deadline = time.Now().Add(10 * time.Second)
-	if err := c.enqueueWorkItem(wi); err != nil {
+	if c.closed.Load() {
+		releaseClientWorkItem(wi)
+		return false
+	}
+	c.nowaitEnqueuing.Add(1)
+	if err := c.enqueueNew(wi, true); err != nil {
 		releaseClientWorkItem(wi)
 		return false
 	}
@@ -164,9 +196,12 @@ func (c *Client) SendNowait(req RequestWriter, releaseReq func(req RequestWriter
 //
 // ErrTimeout is returned if the server didn't return response until
 // the given deadline.
+//
+// ErrClientClosed is returned after Close.
 func (c *Client) DoDeadline(req RequestWriter, resp ResponseReader, deadline time.Time) error {
-	c.once.Do(c.init)
-
+	if c.closed.Load() {
+		return ErrClientClosed
+	}
 	n := c.incPendingRequests()
 
 	if n >= c.maxPendingRequests() {
@@ -178,9 +213,12 @@ func (c *Client) DoDeadline(req RequestWriter, resp ResponseReader, deadline tim
 	wi.req = req
 	wi.resp = resp
 	wi.deadline = deadline
-	if err := c.enqueueWorkItem(wi); err != nil {
-		c.decPendingRequests()
+	if err := c.enqueueNew(wi, false); err != nil {
+		// enqueueNew has dropped the pending count
 		releaseClientWorkItem(wi)
+		if err == ErrClientClosed {
+			return err
+		}
 		return c.getError(err)
 	}
 
@@ -197,27 +235,78 @@ func (c *Client) DoDeadline(req RequestWriter, resp ResponseReader, deadline tim
 	return err
 }
 
-func (c *Client) enqueueWorkItem(wi *clientWorkItem) error {
+// enqueueNew queues a new request unless the client is closed. The caller
+// has counted the request already: in nowaitEnqueuing for SendNowait (nowait),
+// in pendingRequestsCount for DoDeadline. An old request evicted to make room
+// is finished after the count is dropped, since that runs its releaseReq,
+// which may call the client, Close included.
+func (c *Client) enqueueNew(wi *clientWorkItem, nowait bool) error {
+	evicted, err := c.enqueueNewCounted(wi, nowait)
+	c.finishEvicted(evicted)
+	return err
+}
+
+// enqueueNewCounted drops the caller's count, unless wi is a DoDeadline
+// request it queued: DoDeadline drops that once the request is done. The
+// count is dropped on a panic too (init panics without NewResponse), so
+// Close is not left waiting for it.
+func (c *Client) enqueueNewCounted(wi *clientWorkItem, nowait bool) (evicted *clientWorkItem, err error) {
+	queued := false
+	defer func() {
+		if nowait {
+			c.nowaitEnqueuing.Add(-1)
+		} else if !queued {
+			c.decPendingRequests()
+		}
+	}()
+
+	if c.closed.Load() {
+		return nil, ErrClientClosed
+	}
+	c.once.Do(c.init)
+	evicted, err = c.enqueueWorkItem(wi)
+	queued = err == nil
+	return evicted, err
+}
+
+// requeue puts back a request taken out of the queue.
+func (c *Client) requeue(wi *clientWorkItem) {
+	evicted, err := c.enqueueWorkItem(wi)
+	c.finishEvicted(evicted)
+	if err != nil {
+		c.doneError(wi, err)
+	}
+}
+
+// finishEvicted finishes a request evicted by PrioritizeNewRequests.
+func (c *Client) finishEvicted(wi *clientWorkItem) {
+	if wi != nil {
+		c.doneError(wi, ErrPendingRequestsOverflow)
+	}
+}
+
+// enqueueWorkItem queues wi. With PrioritizeNewRequests, an old request may
+// be taken out to make room: it is returned for finishEvicted.
+func (c *Client) enqueueWorkItem(wi *clientWorkItem) (evicted *clientWorkItem, err error) {
 	select {
 	case c.pendingRequests <- wi:
-		return nil
+		return nil, nil
 	default:
 		if !c.PrioritizeNewRequests {
-			return ErrPendingRequestsOverflow
+			return nil, ErrPendingRequestsOverflow
 		}
 
 		// slow path
 		select {
 		case wiOld := <-c.pendingRequests:
-			c.doneError(wiOld, ErrPendingRequestsOverflow)
 			select {
 			case c.pendingRequests <- wi:
-				return nil
+				return wiOld, nil
 			default:
-				return ErrPendingRequestsOverflow
+				return wiOld, ErrPendingRequestsOverflow
 			}
 		default:
-			return ErrPendingRequestsOverflow
+			return nil, ErrPendingRequestsOverflow
 		}
 	}
 }
@@ -238,11 +327,18 @@ func (c *Client) init() {
 	n := c.maxPendingRequests()
 	c.pendingRequests = make(chan *clientWorkItem, n)
 	c.pendingResponses = make(map[uint32]*clientWorkItem, n)
+	c.sweeperStop = make(chan struct{})
+	c.sweeperDone = make(chan struct{})
+	c.stopCh = make(chan struct{})
+	c.workerDone = make(chan struct{})
 
 	go func() {
+		defer close(c.sweeperDone)
 		sleepDuration := 10 * time.Millisecond
 		for {
-			time.Sleep(sleepDuration)
+			if !sleep(sleepDuration, c.sweeperStop) {
+				return
+			}
 			ok1 := c.unblockStaleRequests()
 			ok2 := c.unblockStaleResponses()
 			if ok1 || ok2 {
@@ -259,7 +355,109 @@ func (c *Client) init() {
 		}
 	}()
 
-	go c.worker()
+	go func() {
+		defer close(c.workerDone)
+		c.worker()
+	}()
+
+	c.started.Store(true)
+}
+
+// Close stops the client. New requests are refused at once with
+// ErrClientClosed, while those already made run until answered or until
+// their own deadline, which is 10s for SendNowait requests. Then the
+// SendNowait requests still queued are written out, the client's goroutines
+// stop and its connection is closed.
+//
+// Close may take as long as the latest deadline of a pending request, plus
+// WriteTimeout (10s if unset) for the final write, plus a dial if the client
+// was not connected while requests were still queued. Without WriteTimeout, a
+// request already stuck in a write to a server that stopped reading holds
+// Close as it holds the request's caller, until the connection breaks.
+// Calling it again waits for the first call. The error is always nil: Close
+// implements io.Closer.
+func (c *Client) Close() error {
+	c.closeOnce.Do(c.close)
+	return nil
+}
+
+func (c *Client) close() {
+	c.closed.Store(true)
+
+	// Wait for the requests that missed closed, for what is queued and for
+	// what awaits a response; the sweeper still runs, so every request ends
+	// by its deadline. The counts are read before started: a request that
+	// started the client did so before its count dropped.
+	for !c.idle() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !c.started.Load() {
+		return
+	}
+
+	close(c.sweeperStop)
+	<-c.sweeperDone
+	close(c.stopCh)
+	<-c.workerDone
+
+	// what was not written, the server being unreachable: a caller must
+	// never be left waiting
+	for {
+		select {
+		case wi := <-c.pendingRequests:
+			c.doneClosed(wi)
+		default:
+			c.pendingResponsesLock.Lock()
+			for reqID, wi := range c.pendingResponses {
+				c.doneClosed(wi)
+				delete(c.pendingResponses, reqID)
+			}
+			c.pendingResponsesLock.Unlock()
+			return
+		}
+	}
+}
+
+// idle reports whether no request is being enqueued, queued or awaiting a
+// response.
+func (c *Client) idle() bool {
+	if c.nowaitEnqueuing.Load() > 0 || c.PendingRequests() > 0 {
+		return false
+	}
+	// the queue exists once started is set
+	return !c.started.Load() || len(c.pendingRequests) == 0
+}
+
+// doneClosed finishes wi with ErrClientClosed, which getError would replace
+// with the last connection error.
+func (c *Client) doneClosed(wi *clientWorkItem) {
+	if wi.resp != nil {
+		wi.done <- ErrClientClosed
+	} else {
+		releaseClientWorkItem(wi)
+	}
+}
+
+// stopping reports whether Close is stopping the worker.
+func (c *Client) stopping() bool {
+	select {
+	case <-c.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// sleep waits for d and reports false if stop is closed meanwhile.
+func sleep(d time.Duration, stop <-chan struct{}) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-stop:
+		return false
+	}
 }
 
 func (c *Client) unblockStaleRequests() bool {
@@ -273,9 +471,7 @@ func (c *Client) unblockStaleRequests() bool {
 				c.doneError(wi, ErrTimeout)
 				found = true
 			} else {
-				if err := c.enqueueWorkItem(wi); err != nil {
-					c.doneError(wi, err)
-				}
+				c.requeue(wi)
 			}
 		default:
 			return found
@@ -321,22 +517,37 @@ func (c *Client) worker() {
 		dial = fasthttp.Dial
 	}
 	for {
-		// Wait for the first request before dialing the server.
-		wi := <-c.pendingRequests
-		if err := c.enqueueWorkItem(wi); err != nil {
-			c.doneError(wi, err)
+		// Wait for the first request before dialing the server. Once Close
+		// has stopped the worker, requests still queued are delivered over
+		// one last connection: no retry after it.
+		var wi *clientWorkItem
+		select {
+		case wi = <-c.pendingRequests:
+		default:
+			select {
+			case wi = <-c.pendingRequests:
+			case <-c.stopCh:
+				return
+			}
 		}
+		c.requeue(wi)
 
 		conn, err := dial(c.Addr)
 		if err != nil {
 			c.setLastError(fmt.Errorf("cannot connect to %q: %s", c.Addr, err))
-			time.Sleep(time.Second)
+			if !sleep(time.Second, c.stopCh) {
+				return
+			}
 			continue
 		}
 		c.setLastError(err)
 		laddr := conn.LocalAddr().String()
 		raddr := conn.RemoteAddr().String()
 		err = c.serveConn(conn)
+		if c.stopping() {
+			// closed by Close, not by the server: leave the last error be
+			return
+		}
 
 		// close all the pending responses, since they cannot be completed
 		// after the connection is closed.
@@ -368,7 +579,7 @@ func (c *Client) serveConn(conn net.Conn) error {
 	br, bw, err := newBufioConn(cfg)
 	if err != nil {
 		conn.Close()
-		time.Sleep(time.Second)
+		sleep(time.Second, c.stopCh)
 		return err
 	}
 
@@ -389,6 +600,18 @@ func (c *Client) serveConn(conn net.Conn) error {
 		conn.Close()
 		<-writerDone
 	case err = <-writerDone:
+		conn.Close()
+		<-readerDone
+	case <-c.stopCh:
+		// The writer sees it too: it writes what is queued and returns. Bound
+		// that here, since the writer may be stuck in a write already: the
+		// server may have stopped reading.
+		d := c.WriteTimeout
+		if d <= 0 {
+			d = closeWriteTimeout
+		}
+		conn.SetWriteDeadline(time.Now().Add(d))
+		err = <-writerDone
 		conn.Close()
 		<-readerDone
 	}
@@ -417,13 +640,25 @@ func (c *Client) connWriter(bw *bufio.Writer, conn net.Conn, stopCh <-chan struc
 
 	writeTimeout := c.WriteTimeout
 	var nextReqID uint32
+	stopping := false
 	for {
 		select {
 		case wi = <-c.pendingRequests:
 		default:
+			if stopping {
+				// Close: everything queued is written
+				if err := bw.Flush(); err != nil {
+					return fmt.Errorf("cannot flush requests data to the server: %s", err)
+				}
+				return nil
+			}
+
 			// slow path
 			select {
 			case wi = <-c.pendingRequests:
+			case <-c.stopCh:
+				stopping = true
+				continue
 			case <-stopCh:
 				return nil
 			case <-flushCh:
@@ -450,7 +685,8 @@ func (c *Client) connWriter(bw *bufio.Writer, conn net.Conn, stopCh <-chan struc
 			reqID = nextReqID
 		}
 
-		if writeTimeout > 0 {
+		// while stopping, the deadline Close set holds for all that is left
+		if writeTimeout > 0 && !stopping {
 			if err := conn.SetWriteDeadline(t.Add(writeTimeout)); err != nil {
 				// do not panic here, since the error may
 				// indicate that the connection is already closed
