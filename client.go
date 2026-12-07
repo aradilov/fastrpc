@@ -110,10 +110,18 @@ type Client struct {
 
 	once sync.Once
 
-	// closeMu is held for reading while a request is enqueued, so Close,
-	// which sets closed under it, never misses one.
-	closeMu sync.RWMutex
-	closed  bool
+	// closed is set by Close. A request counts itself before it checks
+	// closed - DoDeadline in pendingRequestsCount, SendNowait in
+	// nowaitEnqueuing - and Close waits for both counts after setting it, so
+	// either the request sees closed or Close sees the request. No lock is
+	// taken on the request path. A request also checks closed before it
+	// counts itself: once closed is set, refused requests leave the counts
+	// alone, so a stream of them cannot keep Close waiting.
+	closed          atomic.Bool
+	nowaitEnqueuing atomic.Int32
+
+	// started is set once init has made the queue and started the goroutines.
+	started atomic.Bool
 
 	closeOnce sync.Once
 
@@ -172,7 +180,12 @@ func (c *Client) SendNowait(req RequestWriter, releaseReq func(req RequestWriter
 	wi.req = req
 	wi.releaseReq = releaseReq
 	wi.deadline = time.Now().Add(10 * time.Second)
-	if err := c.enqueueNew(wi); err != nil {
+	if c.closed.Load() {
+		releaseClientWorkItem(wi)
+		return false
+	}
+	c.nowaitEnqueuing.Add(1)
+	if err := c.enqueueNew(wi, true); err != nil {
 		releaseClientWorkItem(wi)
 		return false
 	}
@@ -186,6 +199,9 @@ func (c *Client) SendNowait(req RequestWriter, releaseReq func(req RequestWriter
 //
 // ErrClientClosed is returned after Close.
 func (c *Client) DoDeadline(req RequestWriter, resp ResponseReader, deadline time.Time) error {
+	if c.closed.Load() {
+		return ErrClientClosed
+	}
 	n := c.incPendingRequests()
 
 	if n >= c.maxPendingRequests() {
@@ -197,8 +213,8 @@ func (c *Client) DoDeadline(req RequestWriter, resp ResponseReader, deadline tim
 	wi.req = req
 	wi.resp = resp
 	wi.deadline = deadline
-	if err := c.enqueueNew(wi); err != nil {
-		c.decPendingRequests()
+	if err := c.enqueueNew(wi, false); err != nil {
+		// enqueueNew has dropped the pending count
 		releaseClientWorkItem(wi)
 		if err == ErrClientClosed {
 			return err
@@ -219,24 +235,38 @@ func (c *Client) DoDeadline(req RequestWriter, resp ResponseReader, deadline tim
 	return err
 }
 
-// enqueueNew queues a new request unless the client is closed. It holds
-// closeMu for reading meanwhile, so Close never misses a request; an old
-// request evicted to make room is finished after the lock is released,
-// since that runs the request's releaseReq, which may call the client.
-func (c *Client) enqueueNew(wi *clientWorkItem) error {
-	evicted, err := c.enqueueNewLocked(wi)
+// enqueueNew queues a new request unless the client is closed. The caller
+// has counted the request already: in nowaitEnqueuing for SendNowait (nowait),
+// in pendingRequestsCount for DoDeadline. An old request evicted to make room
+// is finished after the count is dropped, since that runs its releaseReq,
+// which may call the client, Close included.
+func (c *Client) enqueueNew(wi *clientWorkItem, nowait bool) error {
+	evicted, err := c.enqueueNewCounted(wi, nowait)
 	c.finishEvicted(evicted)
 	return err
 }
 
-func (c *Client) enqueueNewLocked(wi *clientWorkItem) (*clientWorkItem, error) {
-	c.closeMu.RLock()
-	defer c.closeMu.RUnlock()
-	if c.closed {
+// enqueueNewCounted drops the caller's count, unless wi is a DoDeadline
+// request it queued: DoDeadline drops that once the request is done. The
+// count is dropped on a panic too (init panics without NewResponse), so
+// Close is not left waiting for it.
+func (c *Client) enqueueNewCounted(wi *clientWorkItem, nowait bool) (evicted *clientWorkItem, err error) {
+	queued := false
+	defer func() {
+		if nowait {
+			c.nowaitEnqueuing.Add(-1)
+		} else if !queued {
+			c.decPendingRequests()
+		}
+	}()
+
+	if c.closed.Load() {
 		return nil, ErrClientClosed
 	}
 	c.once.Do(c.init)
-	return c.enqueueWorkItem(wi)
+	evicted, err = c.enqueueWorkItem(wi)
+	queued = err == nil
+	return evicted, err
 }
 
 // requeue puts back a request taken out of the queue.
@@ -329,6 +359,8 @@ func (c *Client) init() {
 		defer close(c.workerDone)
 		c.worker()
 	}()
+
+	c.started.Store(true)
 }
 
 // Close stops the client. New requests are refused at once with
@@ -350,18 +382,17 @@ func (c *Client) Close() error {
 }
 
 func (c *Client) close() {
-	c.closeMu.Lock()
-	c.closed = true
-	started := c.stopCh != nil
-	c.closeMu.Unlock()
-	if !started {
-		return
-	}
+	c.closed.Store(true)
 
-	// wait for what is queued or awaiting a response; the sweeper still runs,
-	// so every request ends by its deadline
-	for c.PendingRequests() > 0 || len(c.pendingRequests) > 0 {
+	// Wait for the requests that missed closed, for what is queued and for
+	// what awaits a response; the sweeper still runs, so every request ends
+	// by its deadline. The counts are read before started: a request that
+	// started the client did so before its count dropped.
+	for !c.idle() {
 		time.Sleep(10 * time.Millisecond)
+	}
+	if !c.started.Load() {
+		return
 	}
 
 	close(c.sweeperStop)
@@ -385,6 +416,16 @@ func (c *Client) close() {
 			return
 		}
 	}
+}
+
+// idle reports whether no request is being enqueued, queued or awaiting a
+// response.
+func (c *Client) idle() bool {
+	if c.nowaitEnqueuing.Load() > 0 || c.PendingRequests() > 0 {
+		return false
+	}
+	// the queue exists once started is set
+	return !c.started.Load() || len(c.pendingRequests) == 0
 }
 
 // doneClosed finishes wi with ErrClientClosed, which getError would replace

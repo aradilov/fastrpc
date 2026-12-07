@@ -5,6 +5,8 @@ import (
 	"net"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -195,9 +197,10 @@ func TestClientCloseServerNotReading(t *testing.T) {
 	}
 }
 
-// A request evicted by PrioritizeNewRequests is released with no lock held:
-// its releaseReq may call the client, even while Close waits for that lock.
-func TestClientEvictionReleasesWithoutLock(t *testing.T) {
+// A request evicted by PrioritizeNewRequests is released once the SendNowait
+// that evicted it no longer counts as enqueueing: its releaseReq may call the
+// client, Close included, which waits for that count to drop.
+func TestClientEvictionReleasesUncounted(t *testing.T) {
 	dialing := make(chan struct{}, 1)
 	gate := make(chan struct{})
 	defer close(gate)
@@ -214,11 +217,7 @@ func TestClientEvictionReleasesWithoutLock(t *testing.T) {
 
 	evicted := make(chan bool, 2)
 	release := func(RequestWriter) {
-		free := c.closeMu.TryLock()
-		if free {
-			c.closeMu.Unlock()
-		}
-		evicted <- free
+		evicted <- c.nowaitEnqueuing.Load() == 0
 	}
 
 	var a, b tlv.Request
@@ -235,10 +234,86 @@ func TestClientEvictionReleasesWithoutLock(t *testing.T) {
 	select {
 	case free := <-evicted:
 		if !free {
-			t.Fatal("releaseReq of an evicted request ran under closeMu")
+			t.Fatal("releaseReq of an evicted request ran while its evictor still counted as enqueueing")
 		}
 	case <-time.After(time.Second):
 		t.Fatal("no request was evicted")
+	}
+}
+
+// TestClientCloseRacesRequests closes clients while many goroutines send
+// with DoDeadline and SendNowait, some before the client has started. No
+// request may slip past Close: each DoDeadline returns, nil or
+// ErrClientClosed, each SendNowait's releaseReq is called, and no client
+// goroutine is left running.
+func TestClientCloseRacesRequests(t *testing.T) {
+	before := clientGoroutines()
+	serverStop, ln := newTestServer(testEchoHandler)
+	defer serverStop()
+
+	const senders = 8
+	for iter := 0; iter < 30; iter++ {
+		c := newTestClient(ln)
+		var (
+			sent, released atomic.Int64
+			stop           = make(chan struct{})
+			wg             sync.WaitGroup
+			errMu          sync.Mutex
+			badErr         error
+		)
+		release := func(RequestWriter) { released.Add(1) }
+		for g := 0; g < senders; g++ {
+			wg.Add(1)
+			go func(g int) {
+				defer wg.Done()
+				for i := 0; ; i++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					if (g+i)%2 == 0 {
+						sent.Add(1)
+						// a fresh request: req may not be reused until released
+						c.SendNowait(&tlv.Request{}, release)
+						continue
+					}
+					var req tlv.Request
+					var resp tlv.Response
+					req.SwapValue([]byte("x"))
+					err := c.DoDeadline(&req, &resp, time.Now().Add(5*time.Second))
+					if err != nil && err != ErrClientClosed {
+						errMu.Lock()
+						badErr = err
+						errMu.Unlock()
+					}
+				}
+			}(g)
+		}
+
+		// iteration 0 closes before any request can start the client
+		time.Sleep(time.Duration(iter%5) * time.Millisecond)
+		closeWithin(t, c)
+		requireClosed(t, c)
+		close(stop)
+
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("iteration %d: a request was left waiting after Close", iter)
+		}
+		if badErr != nil {
+			t.Fatalf("iteration %d: DoDeadline: %v", iter, badErr)
+		}
+		if s, r := sent.Load(), released.Load(); s != r {
+			t.Fatalf("iteration %d: %d SendNowait calls, %d released", iter, s, r)
+		}
+	}
+
+	if n := waitClientGoroutines(before); n > before {
+		t.Fatalf("%d client goroutines after Close, %d before", n, before)
 	}
 }
 
